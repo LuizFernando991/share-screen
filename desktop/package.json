@@ -1,7 +1,7 @@
 {
   "name": "p2p-share-screen",
   "productName": "ShareScreen",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Compartilhamento de tela em salas",
   "author": {
     "name": "Luiz Fernando",
