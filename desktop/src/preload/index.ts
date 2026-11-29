@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
-import type { DesktopApi } from '../shared/api'
+import { SYSTEM_AUDIO_PORT_MESSAGE, type DesktopApi } from '../shared/api'
 
 const api: DesktopApi = {
   platform: process.platform,
@@ -34,13 +34,16 @@ const api: DesktopApi = {
     listSources: () => ipcRenderer.invoke('screen:list-sources'),
     select: (sourceId, audio) => ipcRenderer.invoke('screen:select', sourceId, audio),
     startSystemAudio: () => ipcRenderer.invoke('screen:start-system-audio'),
-    stopSystemAudio: () => ipcRenderer.invoke('screen:stop-system-audio'),
-    onAudioData: (callback) => {
-      const listener = (_event: Electron.IpcRendererEvent, data: Uint8Array): void => callback(data)
-      ipcRenderer.on('screen:audio-data', listener)
-      return () => ipcRenderer.removeListener('screen:audio-data', listener)
-    }
+    stopSystemAudio: () => ipcRenderer.invoke('screen:stop-system-audio')
   }
 }
 
 contextBridge.exposeInMainWorld('api', api)
+
+// MessagePorts cannot cross the contextBridge: relay the Windows system audio
+// port to the page with window.postMessage, which can transfer it.
+// (The preload is type-checked without the DOM lib.)
+declare const window: { postMessage(message: unknown, targetOrigin: string, transfer?: unknown[]): void }
+ipcRenderer.on(SYSTEM_AUDIO_PORT_MESSAGE, (event) => {
+  window.postMessage(SYSTEM_AUDIO_PORT_MESSAGE, '*', event.ports)
+})

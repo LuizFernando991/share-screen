@@ -31,7 +31,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 
-import { SYSTEM_AUDIO_DEVICE_LABEL } from '../../../shared/api'
+import { SYSTEM_AUDIO_DEVICE_LABEL, SYSTEM_AUDIO_PORT_MESSAGE } from '../../../shared/api'
 import {
   DEFAULT_QUALITY,
   publishTestPattern,
@@ -45,6 +45,13 @@ import {
   type ShareQuality
 } from '../lib/share'
 import { limitationLabel, statsSampler, type InboundStats, type OutboundStats, type TrackStats } from '../lib/stats'
+import {
+  PCM_MAX_FRAMES,
+  PCM_TARGET_FRAMES,
+  PCM_WORKLET_NAME,
+  PCM_WORKLET_SOURCE,
+  type PcmWorkletStats
+} from '../lib/pcmWorklet'
 import { SourcePicker } from './SourcePicker'
 
 const isLinux = window.api.platform === 'linux'
@@ -160,6 +167,7 @@ export function Stage({
   const [error, setError] = useState('')
   const systemAudio = useRef<MediaStreamTrack | null>(null)
   const systemAudioCleanup = useRef<(() => void) | null>(null)
+  const systemAudioStats = useRef<PcmWorkletStats | null>(null)
   const controlsRef = useRef<HTMLDivElement>(null)
   useFitLevels(controlsRef)
 
@@ -273,49 +281,44 @@ export function Stage({
   }
 
   async function createWindowsAudioTrack(): Promise<{ track: MediaStreamTrack; cleanup: () => void }> {
-    const context = new AudioContext({ sampleRate: 48000 })
-    const destination = context.createMediaStreamDestination()
-    const processor = context.createScriptProcessor(4096, 0, 2)
-    const chunks: Float32Array[] = []
-    let offset = 0
-
-    const unsubscribe = window.api.screen.onAudioData((data) => {
-      const samples = new Float32Array(data.byteLength / 2)
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
-      for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768
-      chunks.push(samples)
-    })
-    processor.onaudioprocess = (event) => {
-      const left = event.outputBuffer.getChannelData(0)
-      const right = event.outputBuffer.getChannelData(1)
-      left.fill(0)
-      right.fill(0)
-      let written = 0
-      while (written < left.length && chunks.length > 0) {
-        const chunk = chunks[0]
-        const availableFrames = Math.floor((chunk.length - offset) / 2)
-        const frames = Math.min(left.length - written, availableFrames)
-        for (let i = 0; i < frames; i++) {
-          left[written + i] = chunk[offset + i * 2]
-          right[written + i] = chunk[offset + i * 2 + 1]
-        }
-        written += frames
-        offset += frames * 2
-        if (offset >= chunk.length) {
-          chunks.shift()
-          offset = 0
-        }
-      }
+    const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
+    const url = URL.createObjectURL(new Blob([PCM_WORKLET_SOURCE], { type: 'text/javascript' }))
+    try {
+      await context.audioWorklet.addModule(url)
+    } catch (err) {
+      void context.close()
+      throw err
+    } finally {
+      URL.revokeObjectURL(url)
     }
-    processor.connect(destination)
+    const player = new AudioWorkletNode(context, PCM_WORKLET_NAME, {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      processorOptions: { targetFrames: PCM_TARGET_FRAMES, maxFrames: PCM_MAX_FRAMES }
+    })
+    player.port.onmessage = (e: MessageEvent<PcmWorkletStats>) => {
+      systemAudioStats.current = e.data
+    }
+    const destination = context.createMediaStreamDestination()
+    player.connect(destination)
+    // The main process sends a MessagePort (relayed by the preload) when the
+    // capture starts; it goes straight to the worklet, so the audio never
+    // waits on this thread.
+    const onPort = (e: MessageEvent) => {
+      const port = e.source === window && e.data === SYSTEM_AUDIO_PORT_MESSAGE ? e.ports[0] : undefined
+      if (port) player.port.postMessage({ port }, [port])
+    }
+    window.addEventListener('message', onPort)
     await context.resume()
     const [track] = destination.stream.getAudioTracks()
     return {
       track,
       cleanup: () => {
-        unsubscribe()
-        processor.disconnect()
+        window.removeEventListener('message', onPort)
+        player.disconnect()
         track.stop()
+        systemAudioStats.current = null
         void context.close()
       }
     }
@@ -405,6 +408,10 @@ export function Stage({
       stopTestPattern() {
         stopPattern?.()
         stopPattern = null
+      },
+      /** Windows audio path: backlog/skips/underruns of the worklet (null elsewhere). */
+      systemAudioQueue() {
+        return systemAudioStats.current
       },
       audioSubscriptions() {
         return [...room.remoteParticipants.values()].map((p) => ({

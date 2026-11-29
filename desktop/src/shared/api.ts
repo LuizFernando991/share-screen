@@ -114,9 +114,14 @@ export interface DesktopApi {
     /** Starts the platform-specific system audio capture. */
     startSystemAudio(): Promise<boolean>
     stopSystemAudio(): Promise<void>
-    onAudioData(callback: (data: Uint8Array) => void): () => void
   }
 }
+
+/**
+ * window.postMessage data with which the preload hands the renderer the
+ * MessagePort carrying the Windows system audio (s16le stereo 48 kHz).
+ */
+export const SYSTEM_AUDIO_PORT_MESSAGE = 'screen:audio-port'
 
 /** Label of the virtual microphone created by venmic on Linux. */
 export const SYSTEM_AUDIO_DEVICE_LABEL = 'vencord-screen-share'

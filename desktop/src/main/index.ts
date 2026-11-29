@@ -115,7 +115,7 @@ function registerIpc(backend: Backend, settings: Settings): void {
     selectSource(sourceId ? String(sourceId) : null, Boolean(audio))
   )
   ipcMain.handle('screen:start-system-audio', (event) =>
-    startSystemAudio(settings.audioExcludedApps, (chunk) => event.sender.send('screen:audio-data', chunk))
+    startSystemAudio(settings.audioExcludedApps, event.sender)
   )
   ipcMain.handle('screen:stop-system-audio', () => stopSystemAudio())
   ipcMain.on('tray:state', (_e, state: MediaState) => {

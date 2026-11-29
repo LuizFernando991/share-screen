@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
-import { app, desktopCapturer, type Session } from 'electron'
+import { app, desktopCapturer, MessageChannelMain, type MessagePortMain, type Session, type WebContents } from 'electron'
 
-import type { ScreenSource } from '../shared/api'
+import { SYSTEM_AUDIO_PORT_MESSAGE, type ScreenSource } from '../shared/api'
 
 // Minimal shape of @vencord/venmic's PatchBay (optional, Linux only).
 interface PatchBay {
@@ -25,6 +25,7 @@ interface LoopbackCapture {
 
 const execFileAsync = promisify(execFile)
 let windowsCapture: LoopbackCapture | null = null
+let windowsAudioPort: MessagePortMain | null = null
 
 let pending: { sourceId: string | null; audio: boolean } = { sourceId: null, audio: false }
 
@@ -103,8 +104,8 @@ async function getPatchBay(): Promise<PatchBay | null> {
  * Linux: links the audio of every app except ours into venmic's virtual
  * microphone, so viewers do not hear other rooms we are watching.
  */
-export async function startSystemAudio(excludedApps: string[], sendAudio?: (chunk: Buffer) => void): Promise<boolean> {
-  if (process.platform === 'win32') return startWindowsSystemAudio(excludedApps, sendAudio)
+export async function startSystemAudio(excludedApps: string[], renderer: WebContents): Promise<boolean> {
+  if (process.platform === 'win32') return startWindowsSystemAudio(excludedApps, renderer)
   const bay = await getPatchBay()
   if (!bay) return false
   const ownAudio = app.getAppMetrics().find((m) => m.name === 'Audio Service')?.pid
@@ -126,11 +127,17 @@ export async function startSystemAudio(excludedApps: string[], sendAudio?: (chun
 export async function stopSystemAudio(): Promise<void> {
   windowsCapture?.stop()
   windowsCapture = null
+  windowsAudioPort?.close()
+  windowsAudioPort = null
   ;(await getPatchBay())?.unlink()
 }
 
-async function startWindowsSystemAudio(excludedApps: string[], sendAudio?: (chunk: Buffer) => void): Promise<boolean> {
-  if (!sendAudio) return false
+/**
+ * Windows: native loopback capture. The chunks go to the renderer's audio
+ * worklet through a MessagePort, so they never queue behind the renderer's
+ * main thread (see pcmWorklet.ts).
+ */
+async function startWindowsSystemAudio(excludedApps: string[], renderer: WebContents): Promise<boolean> {
   const module = (await import('loopback-capture')) as unknown as {
     default?: { LoopbackCapture: new () => LoopbackCapture }
     LoopbackCapture?: new () => LoopbackCapture
@@ -140,14 +147,20 @@ async function startWindowsSystemAudio(excludedApps: string[], sendAudio?: (chun
 
   const excluded = await findExcludedWindowsProcess(excludedApps)
   if (excludedApps.length > 0 && !excluded) return false
+  await stopSystemAudio()
+  const { port1, port2 } = new MessageChannelMain()
+  renderer.postMessage(SYSTEM_AUDIO_PORT_MESSAGE, null, [port2])
+  const send = (chunk: Buffer): void => port1.postMessage(chunk)
   const capture = new Capture()
   try {
-    if (excluded) capture.start(excluded.pid, false, sendAudio)
-    else capture.startSystemAudio(sendAudio)
+    if (excluded) capture.start(excluded.pid, false, send)
+    else capture.startSystemAudio(send)
     windowsCapture = capture
+    windowsAudioPort = port1
     return true
   } catch (err) {
     capture.stop()
+    port1.close()
     console.warn('Windows audio capture unavailable:', err)
     return false
   }
